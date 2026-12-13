@@ -1,0 +1,1185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Emberfall Tactics</title>
+<style>
+  html,body{margin:0;padding:0;background:#0b1d1f;height:100%}
+  body{display:flex;align-items:center;justify-content:center;min-height:100vh;
+       font-family:Georgia,'Times New Roman',serif}
+  #wrap{width:min(98vw,1020px)}
+  canvas{display:block;width:100%;height:auto;border-radius:10px;
+         box-shadow:0 18px 60px rgba(0,0,0,.55);cursor:pointer;background:#122a2c}
+  p{color:#9fc4b8;text-align:center;font-size:13px;margin:8px 0 0}
+</style>
+</head>
+<body>
+<div id="wrap">
+<canvas id="cv" width="960" height="640"></canvas>
+<p>Emberfall Tactics — click a hero, click a glowing tile to move, click a red target to strike. E ends the turn.</p>
+</div>
+<script>
+"use strict";
+/* Emberfall Tactics — an original turn-based tactics skirmish.
+   Hold the ember ford: four heroes against the Ashen Company.
+   Seeded RNG only; no network, no assets, everything drawn in code. */
+
+const W = 960, H = 640;
+const COLS = 9, ROWS = 7, TILE = 68;
+const BX = 24, BY = 86;                 // board origin
+const PX = 664;                          // side panel x
+const cv = document.getElementById("cv");
+const ctx = cv.getContext("2d");
+
+// Terrain legend: . plain  F forest(+1 def, cost 2)  H hill(+1 range, cost 2)
+//                 W water(impassable)  T fort(+2 def, heals 2)
+const MAP_ROWS = [
+  "..F...F..",
+  ".H..W..H.",
+  "F..FW.F..",
+  "....T....",
+  "..F.W.F..",
+  ".H..W..H.",
+  "..F...F..",
+];
+const TERRAIN_NAME = {plain:"Plain", forest:"Forest · +1 def", hill:"Hill · +1 range",
+                      water:"River · impassable", fort:"Ember Fort · +2 def, heals 2"};
+function parseMap() {
+  const code = {".":"plain", F:"forest", H:"hill", W:"water", T:"fort"};
+  return MAP_ROWS.map(row => [...row].map(ch => code[ch]));
+}
+
+// type drives the rules (knight/archer/mage/cleric); skin drives the drawing.
+const ROSTER = [
+  {name:"Bram",  title:"Knight of the Ford", team:"player", type:"knight", skin:"knight",
+   x:1, y:3, hp:30, atk:9,  def:3, move:4, crit:0.10},
+  {name:"Wren",  title:"Thorn Archer",       team:"player", type:"archer", skin:"archer",
+   x:0, y:1, hp:21, atk:9,  def:1, move:4, crit:0.20},
+  {name:"Ilya",  title:"Ember Mage",         team:"player", type:"mage",   skin:"mage",
+   x:0, y:5, hp:19, atk:10, def:0, move:3, crit:0.15},
+  {name:"Sera",  title:"Dawn Cleric",        team:"player", type:"cleric", skin:"cleric",
+   x:0, y:3, hp:22, atk:0,  def:1, move:4, crit:0.00, heal:9},
+  {name:"Gorath", title:"Ashen Brute",       team:"enemy",  type:"knight", skin:"brute",
+   x:7, y:3, hp:28, atk:8,  def:2, move:3, crit:0.05},
+  {name:"Vex",    title:"Ashen Stalker",     team:"enemy",  type:"archer", skin:"stalker",
+   x:8, y:1, hp:17, atk:7,  def:1, move:5, crit:0.25},
+  {name:"Morvain",title:"Ashen Hexer",       team:"enemy",  type:"mage",   skin:"hexer",
+   x:8, y:5, hp:16, atk:9,  def:0, move:3, crit:0.10},
+  {name:"Skarn",  title:"Ashen Brute",       team:"enemy",  type:"knight", skin:"brute",
+   x:7, y:5, hp:25, atk:8,  def:2, move:3, crit:0.05},
+  {name:"Nyx",    title:"Ashen Stalker",     team:"enemy",  type:"archer", skin:"stalker",
+   x:8, y:3, hp:16, atk:7,  def:1, move:5, crit:0.25},
+];
+
+const G = {
+  board: parseMap(),
+  units: [],
+  rng: null,
+  phase: "title",        // title | player | enemy | over
+  round: 1,
+  selected: null,        // unit currently ordered
+  reach: null,           // Map from reachableTiles
+  movedFrom: null,       // {x,y} before this unit moved (undo)
+  hover: {x:-1, y:-1},
+  cursor: {x:1, y:3},
+  log: [],
+  floaters: [],          // damage numbers {x,y,text,color,t0}
+  flashes: [],           // hit rings {x,y,color,t0}
+  anim: null,            // {unit, path, i, t} movement tween
+  enemyQueue: [],
+  enemyTimer: 0,
+  result: null,          // "victory" | "defeat"
+  fortHold: {team:null, count:0},
+  muted: false,
+  now: 0,
+  shake: 0,
+};
+
+function resetGame(seed) {
+  G.board = parseMap();
+  G.rng = mulberry32(seed == null ? 20261214 : seed);
+  G.units = ROSTER.map(r => ({...r, maxHp:r.hp, acted:false, px:r.x, py:r.y, flash:0}));
+  G.phase = "player";
+  G.round = 1;
+  G.selected = null; G.reach = null; G.movedFrom = null;
+  G.log = ["The Ashen Company crosses the ford at dusk.",
+           "Hold the Ember Fort. Rout them all, Bram."];
+  G.floaters = []; G.flashes = []; G.anim = null;
+  G.enemyQueue = []; G.result = null; G.shake = 0;
+  G.fortHold = {team:null, count:0};
+}
+function alive(team) { return G.units.filter(u => u.hp > 0 && (!team || u.team === team)); }
+function unitAt(x, y) { return G.units.find(u => u.hp > 0 && u.x === x && u.y === y); }
+function say(line) { G.log.push(line); if (G.log.length > 6) G.log.shift(); }
+
+// board[y][x]: "plain", "forest", "hill", "water", or "fort" (9x7).
+// Unit: {x,y,team,type,hp,maxHp,move,atk,def?,crit?,heal?}.
+// type: "knight", "archer", "mage", or "cleric"; crit is a probability.
+
+function mulberry32(seed) {
+  let state = seed >>> 0;
+  return function () {
+    state = (state + 0x6D2B79F5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), state | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function tileKey(x, y) {
+  return x + "," + y;
+}
+
+function distance(a, b) {
+  return Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
+}
+
+function occupantAt(units, x, y, except) {
+  return units.find(u => u !== except && u.hp > 0 && u.x === x && u.y === y);
+}
+
+// Weighted BFS: buckets visit tiles in increasing movement cost.
+// Allied tiles are retained as transit nodes; check canLand before stopping.
+function reachableTiles(board, units, unit) {
+  const budget = Math.max(0, Math.floor(unit.move));
+  const start = tileKey(unit.x, unit.y);
+  const map = new Map([[start, {cost: 0, prev: null}]]);
+  const buckets = Array.from({length: budget + 1}, () => []);
+  const occupied = new Map(units.filter(u => u !== unit && u.hp > 0)
+    .map(u => [tileKey(u.x, u.y), u]));
+  const dirs = [[1,0], [0,1], [-1,0], [0,-1]];
+  buckets[0].push([unit.x, unit.y]);
+  for (let cost = 0; cost <= budget; cost++) {
+    for (const [x, y] of buckets[cost]) {
+      const prev = tileKey(x, y);
+      if (map.get(prev).cost !== cost) continue;
+      for (const [dx, dy] of dirs) {
+        const nx = x + dx, ny = y + dy, terrain = board[ny]?.[nx];
+        if (!terrain || terrain === "water") continue;
+        const key = tileKey(nx, ny), other = occupied.get(key);
+        if (other && other.team !== unit.team) continue;
+        const next = cost + (terrain === "forest" || terrain === "hill" ? 2 : 1);
+        if (next > budget || next >= (map.get(key)?.cost ?? Infinity)) continue;
+        map.set(key, {cost: next, prev});
+        buckets[next].push([nx, ny]);
+      }
+    }
+  }
+  return map;
+}
+
+function canLand(reachable, units, unit, x, y) {
+  return reachable.has(tileKey(x, y)) && !occupantAt(units, x, y, unit);
+}
+
+// Returns [{x,y}, ...] from start through destination, or null if unreachable.
+function reconstructPath(reachable, x, y) {
+  let key = tileKey(x, y);
+  if (!reachable.has(key)) return null;
+  const path = [];
+  while (key !== null) {
+    const [px, py] = key.split(",").map(Number);
+    path.push({x: px, y: py});
+    key = reachable.get(key).prev;
+  }
+  return path.reverse();
+}
+
+function canAttack(board, attacker, defender) {
+  if (attacker.hp <= 0 || defender.hp <= 0 || attacker.team === defender.team) return false;
+  const type = attacker.type, d = distance(attacker, defender);
+  if (type === "knight") return d === 1;
+  if (type !== "archer" && type !== "mage") return false;
+  const hill = board[attacker.y][attacker.x] === "hill" ? 1 : 0;
+  return type === "archer" ? d >= 2 && d <= 3 + hill : d >= 1 && d <= 2 + hill;
+}
+
+function canHeal(healer, target) {
+  const d = distance(healer, target);
+  return healer.type === "cleric" && healer.hp > 0 && target.hp > 0 &&
+    healer.team === target.team && target.hp < target.maxHp && d >= 1 && d <= 2;
+}
+
+function damageProfile(board, attacker, defender, splash = false) {
+  const terrain = board[defender.y][defender.x];
+  const cover = terrain === "fort" ? 2 : terrain === "forest" ? 1 : 0;
+  const highGround = board[attacker.y][attacker.x] === "hill" && terrain !== "hill" ? 1 : 0;
+  const raw = attacker.atk + highGround - (defender.def ?? 0) - cover;
+  const normal = Math.max(1, Math.floor(raw * (splash ? 0.5 : 1)));
+  return {normal, critical: Math.ceil(normal * 1.5),
+    chance: Math.min(1, Math.max(0, attacker.crit ?? 0.1))};
+}
+
+function rollDamage(board, attacker, defender, rng, splash = false) {
+  const p = damageProfile(board, attacker, defender, splash);
+  return rng() < p.chance ? p.critical : p.normal;
+}
+
+// Mage splash hits adjacent enemies only. Only the primary defender can
+// counter, and a counter is a single strike with no splash or further counter.
+function resolveAttack(board, units, attacker, defender, rng) {
+  if (!canAttack(board, attacker, defender)) return null;
+  const hits = [];
+  function hit(from, to, splash, counter) {
+    const damage = Math.min(to.hp, rollDamage(board, from, to, rng, splash));
+    to.hp -= damage;
+    hits.push({from, to, damage, splash, counter});
+  }
+  hit(attacker, defender, false, false);
+  if (attacker.type === "mage") {
+    for (const u of units) {
+      if (u !== defender && u.hp > 0 && u.team !== attacker.team && distance(u, defender) === 1)
+        hit(attacker, u, true, false);
+    }
+  }
+  if (canAttack(board, defender, attacker)) hit(defender, attacker, false, true);
+  return hits;
+}
+
+// Call once after movement. The turn controller tracks spent actions.
+function resolveAction(board, units, unit, action, target, rng) {
+  if (unit.hp <= 0) return null;
+  let hits = [], healed = 0, fortHeal = 0;
+  if (action === "attack") {
+    if (!target || !(hits = resolveAttack(board, units, unit, target, rng))) return null;
+  } else if (action === "heal") {
+    if (!target || !canHeal(unit, target)) return null;
+    healed = Math.min(target.maxHp - target.hp, unit.heal ?? 4);
+    target.hp += healed;
+  } else if (action !== "wait") return null;
+  if (unit.hp > 0 && board[unit.y][unit.x] === "fort") {
+    fortHeal = Math.min(2, unit.maxHp - unit.hp);
+    unit.hp += fortHeal;
+  }
+  return {hits, healed, fortHeal};
+}
+
+function expectedHit(board, attacker, defender, splash = false) {
+  const {normal, critical, chance} = damageProfile(board, attacker, defender, splash);
+  const hp = defender.hp;
+  return {
+    damage: (1 - chance) * Math.min(hp, normal) + chance * Math.min(hp, critical),
+    kill: (1 - chance) * Number(normal >= hp) + chance * Number(critical >= hp)
+  };
+}
+
+// Score without consuming RNG. Exposure estimates each opponent's best
+// direct hit after moving; expected kills discount that opponent's threat.
+function chooseEnemyAction(board, units, unit) {
+  if (unit.hp <= 0) return null;
+  const foes = units.filter(u => u.hp > 0 && u.team !== unit.team);
+  const allies = units.filter(u => u !== unit && u.hp > 0 && u.team === unit.team);
+  const retreat = unit.hp < 0.3 * unit.maxHp && !allies.some(u => u.type === "cleric");
+  const nearest = p => foes.length ? Math.min(...foes.map(u => distance(p, u))) : 0;
+  const startDistance = nearest(unit);
+  const reach = reachableTiles(board, units, unit);
+  let best = null;
+  for (const [key, {cost}] of reach) {
+    const [x, y] = key.split(",").map(Number);
+    if (!canLand(reach, units, unit, x, y)) continue;
+    const moved = {...unit, x, y};
+    const projected = units.map(u => u === unit ? moved : u);
+    const threats = new Map();
+    for (const foe of foes) {
+      if (foe.type === "cleric") continue;
+      const steps = reachableTiles(board, projected, foe);
+      let threat = 0;
+      for (const step of steps.keys()) {
+        const [fx, fy] = step.split(",").map(Number);
+        if (!canLand(steps, projected, foe, fx, fy)) continue;
+        const from = {...foe, x: fx, y: fy};
+        if (canAttack(board, from, moved))
+          threat = Math.max(threat, expectedHit(board, from, moved).damage);
+      }
+      threats.set(foe, threat);
+    }
+    const position = (retreat ? 0.35 * (nearest(moved) - startDistance) : 0)
+      + (board[y][x] === "fort" ? 0.65 * Math.min(2, unit.maxHp - unit.hp) : 0);
+
+    function consider(action, target, value, kills = new Map()) {
+      let exposure = 0;
+      for (const [foe, threat] of threats) exposure += threat * (1 - (kills.get(foe) ?? 0));
+      const score = position + value - 0.6 * exposure;
+      if (!best || score > best.score || (score === best.score && cost < best.cost))
+        best = {x, y, cost, action, target, score};
+    }
+
+    consider("wait", null, 0);
+    for (const target of foes) {
+      if (!canAttack(board, moved, target)) continue;
+      const kills = new Map();
+      let value = 0;
+      for (const foe of foes) {
+        if (foe !== target && (unit.type !== "mage" || distance(target, foe) !== 1)) continue;
+        const hit = expectedHit(board, moved, foe, foe !== target);
+        kills.set(foe, hit.kill);
+        value += hit.damage * (1 + 0.25 * (1 - foe.hp / foe.maxHp)) + 6 * hit.kill;
+      }
+      if (canAttack(board, target, moved)) {
+        const counter = expectedHit(board, target, moved);
+        value -= (1 - kills.get(target)) * (counter.damage + 6 * counter.kill);
+      }
+      consider("attack", target, value, kills);
+    }
+    for (const ally of allies) {
+      if (canHeal(moved, ally))
+        consider("heal", ally, 0.9 * Math.min(ally.maxHp - ally.hp, unit.heal ?? 4));
+    }
+  }
+  return best;
+}
+/* ---------------- turn flow ---------------- */
+
+function selectUnit(u) {
+  G.selected = u;
+  G.movedFrom = null;
+  G.reach = u && !u.acted ? reachableTiles(G.board, G.units, u) : null;
+  if (u) { G.cursor = {x:u.x, y:u.y}; blip(520, 0.05, "sine", 0.05); }
+}
+function deselect() { G.selected = null; G.reach = null; G.movedFrom = null; }
+
+function targetsFor(u) {
+  if (!u) return [];
+  const foes = alive("enemy").filter(t => canAttack(G.board, u, t));
+  const friends = alive("player").filter(t => canHeal(u, t));
+  return [...foes, ...friends];
+}
+
+function tryMove(u, x, y) {
+  if (!G.reach || !canLand(G.reach, G.units, u, x, y)) return false;
+  const path = reconstructPath(G.reach, x, y);
+  G.movedFrom = {x:u.x, y:u.y};
+  u.x = x; u.y = y;
+  G.reach = null;
+  if (path && path.length > 1) {
+    G.anim = {unit:u, path, i:0, t:0};
+    blip(300, 0.06, "triangle", 0.04);
+  }
+  return true;
+}
+function undoMove() {
+  const u = G.selected;
+  if (!u || !G.movedFrom || u.acted) return;
+  u.x = G.movedFrom.x; u.y = G.movedFrom.y; u.px = u.x; u.py = u.y;
+  G.anim = null;
+  selectUnit(u);
+  say(u.name + " steps back, reconsidering.");
+}
+
+function applyHits(hits, actor) {
+  for (const h of hits) {
+    const crit = h.damage >= damageProfile(G.board, h.from, h.to, h.splash).critical &&
+                 damageProfile(G.board, h.from, h.to, h.splash).critical >
+                 damageProfile(G.board, h.from, h.to, h.splash).normal;
+    addFloater(h.to, "-" + h.damage + (crit ? "!" : ""), crit ? "#ffd166" : "#ff9d7a");
+    h.to.flash = 1;
+    G.flashes.push({x:h.to.x, y:h.to.y, color:crit ? "#ffd166" : "#fa8666", t0:G.now});
+    if (h.counter) say(h.from.name + " counters " + h.to.name + " for " + h.damage + ".");
+    else if (h.splash) say("Ember splash scorches " + h.to.name + " for " + h.damage + ".");
+    else say(h.from.name + " hits " + h.to.name + " for " + h.damage + (crit ? " — a crit!" : "."));
+    if (h.to.hp <= 0) say(h.to.name + " falls" + (h.to.team === "enemy" ? " into the ash." : "!"));
+  }
+  if (hits.length) { thud(); G.shake = Math.min(6, 2 + hits.length * 1.5); }
+}
+
+function finishAction(u) {
+  u.acted = true;
+  deselect();
+  checkEnd();
+  if (G.phase === "player" && alive("player").every(p => p.acted)) endPlayerTurn();
+}
+
+function doAction(u, target) {
+  if (!u || u.acted) return false;
+  let res = null;
+  if (target && target.team === "enemy") res = resolveAction(G.board, G.units, u, "attack", target, G.rng);
+  else if (target) res = resolveAction(G.board, G.units, u, "heal", target, G.rng);
+  else res = resolveAction(G.board, G.units, u, "wait", null, G.rng);
+  if (!res) return false;
+  if (res.hits.length) applyHits(res.hits, u);
+  if (res.healed) {
+    addFloater(target, "+" + res.healed, "#8ff0c8");
+    say(u.name + " mends " + target.name + " for " + res.healed + ".");
+    chime();
+  }
+  if (res.fortHeal) {
+    addFloater(u, "+" + res.fortHeal, "#8ff0c8");
+    say(u.name + " rests in the fort (+" + res.fortHeal + " HP).");
+  }
+  if (!target && !res.fortHeal) say(u.name + " waits, watching the river.");
+  finishAction(u);
+  return true;
+}
+
+function checkFortHold(team) {
+  const holder = unitAt(4, 3);
+  if (holder && holder.team === team) {
+    if (G.fortHold.team === team) G.fortHold.count++;
+    else G.fortHold = {team, count:1};
+    say((team === "player" ? "You hold" : "The Ashen hold") +
+        " the Ember Fort (" + G.fortHold.count + "/2 rounds).");
+    if (G.fortHold.count >= 2) {
+      G.phase = "over";
+      G.result = team === "player" ? "victory" : "defeat";
+      say(team === "player" ? "The fort's ember flares — the ford is yours!"
+                            : "The fort falls. The ember dies…");
+      fanfare(team === "player");
+    }
+  } else if (G.fortHold.team === team) {
+    G.fortHold = {team:null, count:0};
+  }
+}
+
+function endPlayerTurn() {
+  if (G.phase !== "player") return;
+  checkFortHold("enemy");
+  if (G.phase === "over") return;
+  deselect();
+  G.phase = "enemy";
+  G.enemyQueue = alive("enemy").slice();
+  G.enemyTimer = 0.55;
+  say("— The Ashen Company moves —");
+  blip(220, 0.12, "sawtooth", 0.03);
+}
+
+// The core scorer alone is too cautious to cross the river: advancing only
+// adds exposure, so it waits forever. When it finds no worthwhile attack,
+// advance toward the nearest foe instead, stopping at ideal weapon range
+// and preferring cover. (Found by AI-vs-AI simulation: 60-round stalemate.)
+function aggressivePlan(u) {
+  const plan = chooseEnemyAction(G.board, G.units, u);
+  if (!plan || plan.action === "attack" || plan.action === "heal") return plan;
+  const foes = G.units.filter(t => t.hp > 0 && t.team !== u.team);
+  if (!foes.length) return plan;
+  const ideal = u.type === "archer" ? 3 : u.type === "mage" ? 2 : 1;
+  const reach = reachableTiles(G.board, G.units, u);
+  let best = null;
+  for (const key of reach.keys()) {
+    const [x, y] = key.split(",").map(Number);
+    if (!canLand(reach, G.units, u, x, y)) continue;
+    const d = Math.min(...foes.map(t => Math.abs(t.x - x) + Math.abs(t.y - y)));
+    const terrain = G.board[y][x];
+    let score = -Math.abs(d - ideal) * 2 - d * 0.35;
+    if (terrain === "fort") score += 2.2;
+    else if (terrain === "forest") score += 0.9;
+    else if (terrain === "hill" && u.type !== "knight") score += 1.1;
+    if (u.hp < 0.3 * u.maxHp) score += d * 0.8;   // wounded: keep some distance
+    if (!best || score > best.score) best = {x, y, score};
+  }
+  if (best && (best.x !== u.x || best.y !== u.y))
+    return {x:best.x, y:best.y, action:"wait", target:null, score:plan.score};
+  return plan;
+}
+
+function enemyStep() {
+  const u = G.enemyQueue.shift();
+  if (!u || u.hp <= 0) return;
+  const plan = aggressivePlan(u);
+  if (!plan) return;
+  const reach = reachableTiles(G.board, G.units, u);
+  const path = reconstructPath(reach, plan.x, plan.y);
+  u.x = plan.x; u.y = plan.y;
+  if (path && path.length > 1) G.anim = {unit:u, path, i:0, t:0};
+  G.selected = u;
+  const act = () => {
+    G.selected = null;
+    if (plan.action === "attack" && plan.target && plan.target.hp > 0) {
+      const res = resolveAction(G.board, G.units, u, "attack", plan.target, G.rng);
+      if (res) applyHits(res.hits, u);
+    } else if (plan.action === "wait") {
+      const res = resolveAction(G.board, G.units, u, "wait", null, G.rng);
+      if (res && res.fortHeal) addFloater(u, "+" + res.fortHeal, "#8ff0c8");
+    }
+    checkEnd();
+  };
+  if (G.anim) G.anim.onDone = act; else act();
+}
+
+function startPlayerTurn() {
+  checkFortHold("player");
+  if (G.phase === "over") return;
+  G.round++;
+  for (const u of alive("player")) u.acted = false;
+  G.phase = "player";
+  say("— Round " + G.round + ": your move —");
+  blip(660, 0.09, "sine", 0.05);
+}
+
+function checkEnd() {
+  if (G.phase === "over") return;
+  if (alive("enemy").length === 0) {
+    G.phase = "over"; G.result = "victory";
+    say("The ford is quiet. The ember still burns.");
+    fanfare(true);
+  } else if (alive("player").length === 0) {
+    G.phase = "over"; G.result = "defeat";
+    say("The Ashen Company takes the ford…");
+    fanfare(false);
+  }
+}
+
+function forecast(u, target) {
+  if (!u || !target) return null;
+  if (target.team === "player") {
+    return {heal: Math.min(target.maxHp - target.hp, u.heal || 0)};
+  }
+  const p = damageProfile(G.board, u, target);
+  const splash = u.type === "mage"
+    ? alive("enemy").filter(t => t !== target && distance(t, target) === 1).length : 0;
+  let counter = null;
+  if (canAttack(G.board, target, u)) counter = damageProfile(G.board, target, u).normal;
+  return {dmg:p.normal, crit:p.critical, chance:Math.round(p.chance * 100),
+          kill:p.normal >= target.hp, counter, splash};
+}
+
+function addFloater(u, text, color) {
+  G.floaters.push({x:u.x, y:u.y, text, color, t0:G.now});
+}
+
+/* ---------------- tiny synth ---------------- */
+let AC = null;
+function audio() {
+  if (G.muted) return null;
+  try {
+    if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)();
+    if (AC.state === "suspended") AC.resume();
+    return AC;
+  } catch (e) { return null; }
+}
+function tone(freq, dur, type, gain, delay) {
+  const ac = audio(); if (!ac) return;
+  const t = ac.currentTime + (delay || 0);
+  const o = ac.createOscillator(), g = ac.createGain();
+  o.type = type; o.frequency.setValueAtTime(freq, t);
+  g.gain.setValueAtTime(gain, t);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g).connect(ac.destination);
+  o.start(t); o.stop(t + dur + 0.02);
+}
+function blip(f, d, t, g) { tone(f, d, t, g, 0); }
+function thud() { tone(120, 0.16, "triangle", 0.16, 0); tone(70, 0.22, "sine", 0.14, 0.01); }
+function chime() { tone(880, 0.18, "sine", 0.06, 0); tone(1318, 0.24, "sine", 0.05, 0.09); }
+function fanfare(win) {
+  const notes = win ? [523, 659, 784, 1046] : [392, 330, 262, 196];
+  notes.forEach((f, i) => tone(f, 0.32, "triangle", 0.09, i * 0.16));
+}
+
+const EMBER_PALETTE = Object.freeze({
+  plain: "#21504b", forest: "#183e39", hill: "#365650",
+  water: "#173d4d", fort: "#344b48", grout: "#102b2c",
+  ink: "#172429", dusk: "#122a2c", amber: "#ffc879",
+  shadow: "rgba(9,22,25,.29)", ally: "#75d6be", enemy: "#fa8666",
+  knight: "#8fa8b5", archer: "#55936a", mage: "#8e70bf",
+  cleric: "#e8d3a3", brute: "#53545a", hexer: "#673e51", stalker: "#41474e"
+});
+
+function emberPath(ctx, fill, points, stroke, width = 1) {
+  ctx.beginPath();
+  ctx.moveTo(...points[0]);
+  for (let i = 1; i < points.length; i++) ctx.lineTo(...points[i]);
+  if (fill) { ctx.closePath(); ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = width; ctx.stroke(); }
+}
+
+function emberOval(ctx, x, y, rx, ry, fill, stroke, width = 1) {
+  ctx.beginPath(); ctx.ellipse(x, y, rx, ry, 0, 0, Math.PI * 2);
+  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = width; ctx.stroke(); }
+}
+
+function emberBox(ctx, x, y, w, h, fill) {
+  ctx.fillStyle = fill; ctx.fillRect(x, y, w, h);
+}
+
+function drawTerrainTile(ctx, x, y, s, kind, seedRand) {
+  if (!(s > 0)) return;
+  const p = EMBER_PALETTE;
+  // Tile-local RNG keeps redraws independent of draw order and gameplay RNG.
+  let z = (Math.imul(Math.round(x / s), 0x9e3779b1) ^
+           Math.imul(Math.round(y / s), 0x85ebca77) ^ 0x6d2b79f5) >>> 0;
+  const rand = () => {
+    let t = z = (z + 0x6d2b79f5) >>> 0;
+    t = Math.imul(t ^ t >>> 15, t | 1);
+    t ^= t + Math.imul(t ^ t >>> 7, t | 61);
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+  ctx.save(); ctx.translate(x, y); ctx.scale(s / 72, s / 72);
+  ctx.lineCap = "round"; ctx.lineJoin = "round";
+  const poly = (f, a, c, w) => emberPath(ctx, f, a, c, w);
+  const oval = (a, b, c, d, f) => emberOval(ctx, a, b, c, d, f);
+  const box = (a, b, c, d, f) => emberBox(ctx, a, b, c, d, f);
+  box(0, 0, 72, 72, p.grout);
+  box(1, 1, 70, 70, p[kind] || p.plain);
+  box(2, 2, 68, 1, "#ffffff0c");
+  for (let i = 0; i < 9; i++) {
+    const a = 8 + rand() * 54, b = 8 + rand() * 56, d = 1 + rand() * 3;
+    if (kind === "water") {
+      poly(null, [[a, b], [a + d + 4, b]], i % 3 ? "#36616a" : "#689096", 1.3);
+    } else {
+      oval(a, b, d, 1, i % 3 ? "#8ab49332" : "#e9be754d");
+    }
+  }
+  if (kind === "forest") {
+    for (const [a, b, h] of [[24, 45, 20], [47, 43, 24], [37, 57, 18]]) {
+      oval(a + 3, b + 2, 12, 4, p.shadow);
+      box(a - 1.5, b - 7, 3, 9, "#805f4d");
+      poly("#296453", [[a, b - h - 3], [a + 11, b - 4], [a - 10, b - 4]]);
+      poly("#438368", [[a, b - h - 3], [a - 2, b - 9], [a - 10, b - 4]]);
+    }
+  } else if (kind === "hill") {
+    oval(39, 50, 25, 7, p.shadow);
+    poly("#617160", [[12, 48], [34, 23], [44, 25], [62, 49], [38, 54]]);
+    poly("#89947a", [[19, 43], [34, 23], [44, 25], [33, 35]]);
+    poly("#495c52", [[33, 35], [44, 25], [62, 49], [38, 54]]);
+    poly(null, [[28, 31], [34, 24], [41, 26]], "#b9aa7e", 1.4);
+  } else if (kind === "fort") {
+    oval(38, 55, 24, 6, p.shadow);
+    box(17, 28, 38, 25, "#718077");
+    box(17, 46, 38, 7, "#53665e");
+    for (let i = 0; i < 3; i++) box(17 + 15 * i, 22, 8, 9, "#9ba492");
+    poly("#293c38", [[30, 53], [30, 42], [34, 38], [39, 38], [43, 42], [43, 53]]);
+    box(19, 33, 8, 2, "#a2ad98"); box(46, 44, 7, 2, "#a2ad98");
+    box(45, 12, 1.5, 15, p.ink);
+    poly(p.amber, [[46, 12], [57, 14], [46, 19]]);
+  } else if (kind !== "water") {
+    for (let i = 0; i < 3; i++) {
+      const a = 13 + rand() * 46, b = 16 + rand() * 44;
+      poly(null, [[a - 3, b - 4], [a, b], [a + 2, b - 5]], "#5c8b70", 1.2);
+    }
+  }
+  ctx.restore();
+}
+
+function drawUnitFigure(ctx, cx, cy, s, type, team, bob = 0) {
+  if (!(s > 0)) return;
+  const p = EMBER_PALETTE, hostile = team === "enemy" || team === 1;
+  const ring = hostile ? p.enemy : p.ally, cloth = p[type] || p.knight;
+  const wide = type === "brute", helm = type === "knight" || wide;
+  const caster = type === "mage" || type === "hexer";
+  const hood = type === "stalker" || type === "archer" || type === "cleric";
+  ctx.save(); ctx.translate(cx, cy); ctx.scale(s / 72, s / 72);
+  ctx.lineCap = "round"; ctx.lineJoin = "round";
+  const poly = (f, a, c = p.ink, w = 1.6) => emberPath(ctx, f, a, c, w);
+  const line = (c, w, ...a) => emberPath(ctx, null, a, c, w);
+  const oval = (a, b, c, d, f, e, w) => emberOval(ctx, a, b, c, d, f, e, w);
+  oval(2, 22, 25, 9, p.shadow);
+  oval(0, 20, 22, 7, p.dusk, ring, 1.65);
+  oval(0, 20, 17, 4.5, "#ffffff12");
+  ctx.translate(0, bob * 72 / s);
+  const r = wide ? 17 : 12;
+  oval(-7, 17, 5.5, 4, p.ink); oval(7, 17, 5.5, 4, p.ink);
+  poly(cloth, [[-r, 3], [-8, -3], [8, -3], [r, 3], [r + 1, 16], [-r - 1, 16]]);
+  line(hostile ? "#c45b4b" : "#d9ae74", 2, [-r + 2, 12], [r - 2, 12]);
+  oval(0, 12, 2.3, 2, p.amber, p.ink, 1);
+  if (hood) {
+    poly(cloth, [[-14, -9], [-11, -20], [-1, -27], [10, -21], [14, -8], [8, 1], [-8, 1]]);
+  } else {
+    oval(0, -12, wide ? 15 : 13, 13, cloth, p.ink, 1.8);
+  }
+  oval(0, -10, wide ? 10.5 : 9, 7.5, hostile ? "#b88472" : "#e8b993", p.ink, 1.4);
+  oval(-3.3, -10, 1.25, 1.65, p.ink); oval(3.3, -10, 1.25, 1.65, p.ink);
+  if (helm) {
+    poly(hostile ? "#715e62" : "#b6c5cb", [[-13,-16],[-9,-22],[8,-22],[13,-16],[10,-12],[2,-14],[0,-8],[-2,-14],[-10,-12]]);
+    if (wide) {
+      poly("#d3a48e", [[-12,-15],[-18,-18],[-19,-25],[-12,-21]]);
+      poly("#d3a48e", [[12,-15],[18,-18],[19,-25],[12,-21]]);
+    } else {
+      poly("#db5d56", [[-3,-22],[-1,-30],[7,-31],[12,-26],[5,-27],[3,-22]]);
+    }
+  } else if (caster) {
+    poly(cloth, [[-11,-17],[-5,-28],[6,-33],[5,-25],[12,-17]]);
+    oval(0, -16, 16, 3.2, cloth, p.ink, 1.5);
+    line(ring, 1.8, [-7,-21], [8,-21]);
+  } else if (type === "stalker") {
+    poly("#803e40", [[-9,-7],[0,-6],[9,-7],[6,0],[-6,0]]);
+  }
+  if (type === "knight") {
+    poly("#d7e5e6", [[17,9],[18,-12],[23,-18],[25,-11],[21,10]]);
+    line("#e7ad64", 3, [15,8], [25,10]);
+    poly("#607d93", [[-23,2],[-14,-2],[-7,2],[-8,11],[-15,17],[-22,11]]);
+    line(p.amber, 1.8, [-15,2], [-15,12]);
+  } else if (type === "archer") {
+    line("#e5cf9e", 1, [16,-13], [16,17]);
+    ctx.beginPath(); ctx.moveTo(16,-13); ctx.quadraticCurveTo(34,2,16,17);
+    ctx.strokeStyle = "#d6a065"; ctx.lineWidth = 2.8; ctx.stroke();
+  } else if (caster || type === "cleric") {
+    line(p.ink, 5, [18,19], [21,-16]); line("#b7895e", 2.5, [18,19], [21,-16]);
+    if (caster) {
+      oval(21,-17,8,8,hostile ? "#fa866645" : "#bca2fd45");
+      oval(21,-17,5,5,hostile ? ring : "#cab4ff",p.ink,1.4);
+      oval(19.5,-18.5,1.5,1.5,"#fff2d8");
+    } else {
+      line(p.ink, 5, [15,-14], [27,-14]); line(p.ink, 5, [21,-20], [21,-8]);
+      line(p.amber, 2.8, [15,-14], [27,-14]); line(p.amber, 2.8, [21,-20], [21,-8]);
+    }
+  } else if (wide) {
+    line(p.ink, 5, [17,15], [22,-10]); line("#b48564", 2.5, [17,15], [22,-10]);
+    poly("#85828a", [[15,-14],[24,-16],[30,-11],[28,-4],[17,-4]]);
+    line(ring, 1.6, [20,-11], [26,-10]);
+  } else {
+    poly("#c5c2bc", [[15,9],[20,-3],[26,-7],[25,1],[19,11]]);
+    poly("#c5c2bc", [[-15,9],[-20,-3],[-26,-7],[-25,1],[-19,11]]);
+    line(ring, 2.4, [14,8], [21,11]); line(ring, 2.4, [-14,8], [-21,11]);
+  }
+  ctx.restore();
+}
+/* ---------------- drawing ---------------- */
+const INK = "#e8f2ec", DIM = "#9fc4b8", AMBER = "#ffc879", TEAL = "#75d6be", RED = "#fa8666";
+
+function rr(x, y, w, h, r, fill, stroke) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y); ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r); ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h); ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r); ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = 1.5; ctx.stroke(); }
+}
+function text(str, x, y, size, color, align, bold) {
+  ctx.font = (bold ? "bold " : "") + size + "px Georgia, serif";
+  ctx.fillStyle = color; ctx.textAlign = align || "left"; ctx.textBaseline = "middle";
+  ctx.fillText(str, x, y);
+}
+function tileCenter(x, y) { return [BX + x * TILE + TILE / 2, BY + y * TILE + TILE / 2]; }
+
+const BUTTONS = [
+  {id:"wait", label:"Wait  (Space)", x:PX + 16, y:404, w:118, h:38},
+  {id:"undo", label:"Undo move",     x:PX + 142, y:404, w:118, h:38},
+  {id:"end",  label:"End Turn  (E)", x:PX + 16, y:452, w:244, h:42},
+];
+
+function drawBackground() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#17383b"); g.addColorStop(0.55, "#122a2c"); g.addColorStop(1, "#0b1d1f");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // drifting embers, deterministic from index + clock
+  for (let i = 0; i < 42; i++) {
+    const seed = i * 137.5;
+    const ex = (seed * 7.3) % W;
+    const ey = H - ((G.now * (14 + (i % 5) * 6) + seed * 3.1) % (H + 40));
+    const r = 1 + (i % 3) * 0.7;
+    ctx.beginPath(); ctx.arc(ex + Math.sin(G.now * 0.8 + i) * 9, ey, r, 0, Math.PI * 2);
+    ctx.fillStyle = i % 4 ? "rgba(255,183,102,0.5)" : "rgba(117,214,190,0.45)";
+    ctx.fill();
+  }
+  // distant ridge silhouette
+  ctx.beginPath(); ctx.moveTo(0, 74);
+  const ridge = [40, 58, 66, 44, 60, 38, 56, 48, 62, 42, 58, 50, 64, 46, 70];
+  ridge.forEach((y, i) => ctx.lineTo(i * (W / (ridge.length - 1)), y));
+  ctx.lineTo(W, 86); ctx.lineTo(0, 86); ctx.closePath();
+  ctx.fillStyle = "rgba(9,26,28,0.65)"; ctx.fill();
+}
+
+function drawBoard() {
+  rr(BX - 10, BY - 10, COLS * TILE + 20, ROWS * TILE + 20, 12, "rgba(7,20,22,0.55)", "#2c5550");
+  for (let y = 0; y < ROWS; y++)
+    for (let x = 0; x < COLS; x++)
+      drawTerrainTile(ctx, BX + x * TILE, BY + y * TILE, TILE, G.board[y][x]);
+
+  const sel = G.selected;
+  // movement range
+  if (sel && G.reach && G.phase === "player") {
+    for (const key of G.reach.keys()) {
+      const [x, y] = key.split(",").map(Number);
+      if (!canLand(G.reach, G.units, sel, x, y)) continue;
+      const px = BX + x * TILE, py = BY + y * TILE;
+      ctx.fillStyle = (x === G.hover.x && y === G.hover.y)
+        ? "rgba(255,200,121,0.42)" : "rgba(117,214,190,0.30)";
+      ctx.fillRect(px + 3, py + 3, TILE - 6, TILE - 6);
+      ctx.strokeStyle = "rgba(190,255,235,0.55)"; ctx.lineWidth = 1.5;
+      ctx.strokeRect(px + 3.5, py + 3.5, TILE - 7, TILE - 7);
+    }
+    // path preview to hovered tile
+    if (canLand(G.reach, G.units, sel, G.hover.x, G.hover.y)) {
+      const path = reconstructPath(G.reach, G.hover.x, G.hover.y) || [];
+      ctx.beginPath();
+      path.forEach((p, i) => {
+        const [cx, cy] = tileCenter(p.x, p.y);
+        if (i === 0) ctx.moveTo(cx, cy); else ctx.lineTo(cx, cy);
+      });
+      ctx.strokeStyle = AMBER; ctx.lineWidth = 4; ctx.lineCap = "round"; ctx.stroke();
+      const [hx, hy] = tileCenter(G.hover.x, G.hover.y);
+      ctx.beginPath(); ctx.arc(hx, hy, 7, 0, Math.PI * 2);
+      ctx.fillStyle = AMBER; ctx.fill();
+    }
+  }
+  // attack / heal targets
+  if (sel && !G.reach && G.phase === "player" && !sel.acted) {
+    for (const t of targetsFor(sel)) {
+      const px = BX + t.x * TILE, py = BY + t.y * TILE;
+      const pulse = 0.30 + 0.12 * Math.sin(G.now * 6);
+      ctx.fillStyle = t.team === "enemy"
+        ? "rgba(250,110,80," + pulse + ")" : "rgba(120,240,190," + pulse + ")";
+      ctx.fillRect(px + 3, py + 3, TILE - 6, TILE - 6);
+      ctx.strokeStyle = t.team === "enemy" ? RED : TEAL; ctx.lineWidth = 2.5;
+      ctx.strokeRect(px + 3.5, py + 3.5, TILE - 7, TILE - 7);
+    }
+  }
+  // cursor + hover frame
+  const cur = G.phase === "player" ? G.cursor : G.hover;
+  if (cur.x >= 0 && cur.x < COLS && cur.y >= 0 && cur.y < ROWS) {
+    ctx.strokeStyle = "rgba(255,240,210,0.9)"; ctx.lineWidth = 2;
+    ctx.strokeRect(BX + cur.x * TILE + 1.5, BY + cur.y * TILE + 1.5, TILE - 3, TILE - 3);
+  }
+  // selected ring
+  if (sel && sel.hp > 0) {
+    const [cx, cy] = tileCenter(sel.px, sel.py);
+    ctx.beginPath(); ctx.ellipse(cx, cy + 20, 27, 10, 0, 0, Math.PI * 2);
+    ctx.strokeStyle = AMBER; ctx.lineWidth = 3; ctx.stroke();
+  }
+  // hit flashes
+  for (const f of G.flashes) {
+    const age = G.now - f.t0; if (age > 0.45) continue;
+    const [cx, cy] = tileCenter(f.x, f.y);
+    ctx.beginPath(); ctx.arc(cx, cy, 12 + age * 70, 0, Math.PI * 2);
+    ctx.strokeStyle = f.color; ctx.globalAlpha = 1 - age / 0.45; ctx.lineWidth = 4; ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+}
+
+function drawUnits() {
+  const sorted = alive().slice().sort((a, b) => a.py - b.py);
+  for (const u of sorted) {
+    const [cx, cy] = tileCenter(u.px, u.py);
+    const bob = Math.sin(G.now * 2.4 + u.x * 1.7 + u.y) * 1.6;
+    ctx.save();
+    if (u.team === "player" && u.acted && G.phase === "player") ctx.globalAlpha = 0.45;
+    if (u.flash > 0) { ctx.globalAlpha = Math.max(0.35, 1 - u.flash * 0.6); }
+    drawUnitFigure(ctx, cx, cy + 4, TILE, u.skin, u.team, bob);
+    ctx.restore();
+    // name + HP bar
+    const bw = 46, bx = cx - bw / 2, by = cy - 40;
+    text(u.name, cx, by - 8, 12, u.team === "player" ? "#d8fff2" : "#ffd9c9", "center", true);
+    rr(bx - 1, by - 1, bw + 2, 8, 3, "rgba(5,15,16,0.8)");
+    const frac = Math.max(0, u.hp / u.maxHp);
+    rr(bx, by, bw * frac, 6, 3, frac > 0.5 ? "#69d99a" : frac > 0.25 ? "#ffc879" : "#fa6a55");
+    text(u.hp + "", cx, by + 13, 11, "#ffffff", "center", true);
+  }
+  // forecast bubble beside the hovered target
+  const sel = G.selected;
+  if (G.phase === "player" && sel && !sel.acted && !G.reach) {
+    const t = unitAt(G.hover.x, G.hover.y);
+    if (t && targetsFor(sel).includes(t)) {
+      const f = forecast(sel, t);
+      const [tx, ty] = tileCenter(t.x, t.y);
+      const label = f.heal != null ? "Heal +" + f.heal
+        : f.dmg + " dmg" + (f.kill ? " · LETHAL" : "") +
+          (f.counter != null ? " · counter " + f.counter : " · safe");
+      const bw2 = 182;
+      const bx2 = Math.max(BX, Math.min(BX + COLS * TILE - bw2, tx - bw2 / 2));
+      rr(bx2, ty - 86, bw2, 30, 8, "rgba(8,22,24,0.92)",
+         t.team === "enemy" ? RED : TEAL);
+      text(label, bx2 + bw2 / 2, ty - 70, 14, "#ffe9c4", "center", true);
+    }
+  }
+  for (const f of G.floaters) {
+    const age = G.now - f.t0; if (age > 1.15) continue;
+    const [cx, cy] = tileCenter(f.x, f.y);
+    ctx.globalAlpha = 1 - Math.max(0, age - 0.7) / 0.45;
+    text(f.text, cx, cy - 52 - age * 34, 24, f.color, "center", true);
+    ctx.globalAlpha = 1;
+  }
+}
+
+function unitCard(u, y) {
+  if (!u) {
+    text("Select a hero to give orders.", PX + 16, y + 14, 15, DIM);
+    text("Forest/fort give cover; hills extend", PX + 16, y + 40, 13, DIM);
+    text("bow and spell range. The mage splashes.", PX + 16, y + 60, 13, DIM);
+    return;
+  }
+  const [cx] = [PX + 52];
+  drawUnitFigure(ctx, cx, y + 44, 84, u.skin, u.team, 0);
+  text(u.name, PX + 104, y + 18, 24, INK, "left", true);
+  text(u.title, PX + 104, y + 42, 14, AMBER);
+  const range = u.type === "knight" ? "1" : u.type === "archer" ? "2–3"
+              : u.type === "mage" ? "1–2 AoE" : "heal 1–2";
+  text("HP " + u.hp + "/" + u.maxHp + "  ATK " + (u.atk || "—") + "  DEF " + u.def,
+       PX + 100, y + 66, 13, INK);
+  text("Move " + u.move + "  Range " + range + "  Crit " + Math.round(u.crit * 100) + "%",
+       PX + 100, y + 88, 13, DIM);
+  // hp bar
+  rr(PX + 16, y + 104, 244, 10, 5, "rgba(5,15,16,0.8)");
+  rr(PX + 16, y + 104, 244 * Math.max(0, u.hp / u.maxHp), 10, 5,
+     u.team === "player" ? TEAL : RED);
+}
+
+function drawPanel() {
+  rr(PX, BY - 10, 272, ROWS * TILE + 20, 12, "rgba(10,28,30,0.88)", "#2c5550");
+  const banner = G.phase === "enemy" ? "Ashen Company" :
+                 G.phase === "over" ? (G.result === "victory" ? "Victory" : "Defeat") :
+                 "Round " + G.round + " — Your Move";
+  text(banner, PX + 136, BY + 14, 21, G.phase === "enemy" ? RED : AMBER, "center", true);
+  text("Heroes " + alive("player").length + "/4    Ashen " + alive("enemy").length + "/5",
+       PX + 136, BY + 40, 14, DIM, "center");
+
+  const hoverUnit = unitAt(G.hover.x, G.hover.y);
+  const shown = (G.selected && G.phase !== "player") ? G.selected
+              : hoverUnit && hoverUnit !== G.selected ? hoverUnit : G.selected;
+  unitCard(shown, BY + 58);
+
+  // forecast / hint line
+  let hint = "";
+  const sel = G.selected;
+  if (G.phase === "player" && sel && !sel.acted) {
+    if (G.reach) hint = "Click a glowing tile to move " + sel.name + ".";
+    else {
+      const t = hoverUnit && targetsFor(sel).includes(hoverUnit) ? hoverUnit : null;
+      if (t) {
+        const f = forecast(sel, t);
+        hint = f.heal != null ? "Heal " + t.name + " for " + f.heal + " HP — click to mend."
+          : sel.name + " → " + t.name + ": " + f.dmg + " dmg" +
+            (f.kill ? " (lethal!)" : "") + ", crit " + f.crit + " (" + f.chance + "%)" +
+            (f.splash ? ", splash ×" + f.splash : "") +
+            (f.counter != null ? ", counter " + f.counter : ", no counter") + ".";
+      } else if (targetsFor(sel).length) hint = "Click a highlighted target, or Wait.";
+      else hint = "No target in range — Wait, or Undo the move.";
+    }
+  } else if (G.phase === "enemy") hint = "The Ashen Company strikes…";
+  else if (G.phase === "player") hint = "Click a hero. E ends the turn early.";
+  // wrap hint to two lines
+  const words = hint.split(" "); let line1 = "", line2 = "";
+  for (const w of words) { if ((line1 + " " + w).length < 34) line1 += (line1 ? " " : "") + w;
+                           else line2 += (line2 ? " " : "") + w; }
+  text(line1, PX + 16, 356, 14, "#ffe9c4");
+  if (line2) text(line2, PX + 16, 376, 14, "#ffe9c4");
+
+  for (const b of BUTTONS) {
+    const enabled = G.phase === "player" &&
+      (b.id === "end" || (sel && !sel.acted && (b.id === "wait" || G.movedFrom)));
+    rr(b.x, b.y, b.w, b.h, 9, enabled ? "#1d4a46" : "#16302f",
+       enabled ? TEAL : "#2c5550");
+    text(b.label, b.x + b.w / 2, b.y + b.h / 2 + 1, 15,
+         enabled ? INK : "#6d8f86", "center", b.id === "end");
+  }
+  // terrain under cursor + fort-hold status
+  if (G.hover.x >= 0 && G.hover.x < COLS && G.hover.y >= 0 && G.hover.y < ROWS)
+    text(TERRAIN_NAME[G.board[G.hover.y][G.hover.x]], PX + 136, 518, 13, DIM, "center");
+  const fh = G.fortHold;
+  text(fh.team ? (fh.team === "player" ? "You hold the fort " : "Ashen hold the fort ") +
+                 fh.count + "/2 — hold it to win!"
+               : "Rout the Ashen, or hold fort 2 rounds.",
+       PX + 136, 540, 13, fh.team ? AMBER : DIM, "center");
+}
+
+function drawHeaderAndLog() {
+  text("EMBERFALL TACTICS", 24, 34, 30, AMBER, "left", true);
+  text("Hold the ember ford against the Ashen Company", 26, 62, 15, DIM);
+  text(G.muted ? "M: sound off" : "M: sound on", W - 24, 34, 13, DIM, "right");
+  rr(14, 574, W - 28, 54, 10, "rgba(10,28,30,0.88)", "#2c5550");
+  const lines = G.log.slice(-2);
+  lines.forEach((l, i) => text(l, 30, 592 + i * 22, 15, i === lines.length - 1 ? INK : DIM));
+}
+
+function drawTitle() {
+  ctx.fillStyle = "rgba(6,18,20,0.72)"; ctx.fillRect(0, 0, W, H);
+  rr(190, 92, 580, 440, 18, "rgba(13,34,36,0.96)", AMBER);
+  text("EMBERFALL", W / 2, 152, 54, AMBER, "center", true);
+  text("T A C T I C S", W / 2, 198, 30, TEAL, "center", true);
+  text("Four heroes. One river ford. The Ashen Company comes at dusk.",
+       W / 2, 238, 16, INK, "center");
+  const skins = ["knight", "archer", "mage", "cleric"];
+  skins.forEach((s, i) => drawUnitFigure(ctx, W / 2 - 150 + i * 100, 308, 92, s, "player",
+                                         Math.sin(G.now * 2.4 + i) * 2));
+  const how = [
+    "Click a hero, then a glowing tile to move.",
+    "Click a red target to strike — mind the counterattack.",
+    "Forest and fort give cover · hills extend range · mage splashes.",
+    "Sera mends wounds. Rout the Ashen — or hold the fort 2 rounds.",
+  ];
+  how.forEach((l, i) => text(l, W / 2, 372 + i * 24, 15, DIM, "center"));
+  rr(W / 2 - 110, 472, 220, 46, 10, "#8a4b1f", AMBER);
+  text("Begin the Battle", W / 2, 496, 19, "#fff3da", "center", true);
+}
+
+function drawOver() {
+  ctx.fillStyle = "rgba(6,18,20,0.66)"; ctx.fillRect(0, 0, W, H);
+  rr(250, 180, 460, 270, 18, "rgba(13,34,36,0.96)",
+     G.result === "victory" ? AMBER : RED);
+  text(G.result === "victory" ? "THE FORD HOLDS" : "THE FORD FALLS",
+       W / 2, 240, 38, G.result === "victory" ? AMBER : RED, "center", true);
+  text(G.result === "victory"
+       ? "Routed in " + G.round + " rounds, with " + alive("player").length + " heroes standing."
+       : "The ember gutters… but dawn always returns.",
+       W / 2, 286, 16, INK, "center");
+  alive("player").forEach((u, i) =>
+    drawUnitFigure(ctx, W / 2 - (alive("player").length - 1) * 45 + i * 90, 344, 80,
+                   u.skin, "player", 0));
+  rr(W / 2 - 110, 386, 220, 44, 10, "#1d4a46", TEAL);
+  text("Play Again  (R)", W / 2, 409, 18, INK, "center", true);
+}
+
+function draw() {
+  ctx.save();
+  if (G.shake > 0.2) ctx.translate(Math.sin(G.now * 70) * G.shake, Math.cos(G.now * 61) * G.shake * 0.6);
+  drawBackground();
+  drawBoard();
+  drawUnits();
+  drawPanel();
+  drawHeaderAndLog();
+  ctx.restore();
+  if (G.phase === "title") drawTitle();
+  if (G.phase === "over") drawOver();
+}
+
+/* ---------------- update ---------------- */
+let lastT = 0;
+function frame(ts) {
+  const dt = Math.min(0.05, lastT ? (ts - lastT) / 1000 : 0.016);
+  lastT = ts;
+  G.now += dt;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+function update(dt) {
+  G.shake *= Math.pow(0.001, dt);
+  for (const u of G.units) if (u.flash > 0) u.flash = Math.max(0, u.flash - dt * 3);
+  G.floaters = G.floaters.filter(f => G.now - f.t0 < 1.2);
+  G.flashes = G.flashes.filter(f => G.now - f.t0 < 0.5);
+  if (G.anim) {
+    const a = G.anim;
+    a.t += dt * 5.2;
+    while (a.t >= 1 && a.i < a.path.length - 1) { a.t -= 1; a.i++; }
+    const cur = a.path[a.i], nxt = a.path[Math.min(a.i + 1, a.path.length - 1)];
+    a.unit.px = cur.x + (nxt.x - cur.x) * Math.min(1, a.t);
+    a.unit.py = cur.y + (nxt.y - cur.y) * Math.min(1, a.t);
+    if (a.i >= a.path.length - 1) {
+      a.unit.px = a.unit.x; a.unit.py = a.unit.y;
+      const done = a.onDone; G.anim = null;
+      if (done) done();
+    }
+    return;
+  }
+  if (G.phase === "enemy") {
+    G.enemyTimer -= dt;
+    if (G.enemyTimer <= 0) {
+      if (G.enemyQueue.length) { enemyStep(); G.enemyTimer = 0.62; }
+      else if (G.phase === "enemy") startPlayerTurn();
+    }
+  }
+}
+
+/* ---------------- input ---------------- */
+function canvasPos(ev) {
+  const r = cv.getBoundingClientRect();
+  return [(ev.clientX - r.left) * W / r.width, (ev.clientY - r.top) * H / r.height];
+}
+function tileAt(mx, my) {
+  const x = Math.floor((mx - BX) / TILE), y = Math.floor((my - BY) / TILE);
+  return (x >= 0 && x < COLS && y >= 0 && y < ROWS) ? {x, y} : {x:-1, y:-1};
+}
+cv.addEventListener("mousemove", ev => {
+  const [mx, my] = canvasPos(ev);
+  G.hover = tileAt(mx, my);
+  if (G.hover.x >= 0) G.cursor = {...G.hover};
+});
+cv.addEventListener("click", ev => {
+  const [mx, my] = canvasPos(ev);
+  handleClick(mx, my);
+});
+cv.addEventListener("contextmenu", ev => {
+  ev.preventDefault();
+  if (G.phase === "player" && G.selected && G.movedFrom) undoMove();
+  else deselect();
+});
+function handleClick(mx, my) {
+  audio();
+  if (G.phase === "title") {
+    if (mx > W / 2 - 110 && mx < W / 2 + 110 && my > 472 && my < 518) resetGame();
+    return;
+  }
+  if (G.phase === "over") {
+    if (mx > W / 2 - 110 && mx < W / 2 + 110 && my > 386 && my < 430) resetGame();
+    return;
+  }
+  if (G.phase !== "player" || G.anim) return;
+  for (const b of BUTTONS) {
+    if (mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + b.h) {
+      if (b.id === "end") endPlayerTurn();
+      else if (b.id === "wait" && G.selected) doAction(G.selected, null);
+      else if (b.id === "undo") undoMove();
+      return;
+    }
+  }
+  const t = tileAt(mx, my);
+  if (t.x < 0) return;
+  G.cursor = {...t}; G.hover = {...t};
+  clickTile(t.x, t.y);
+}
+function clickTile(x, y) {
+  const u = unitAt(x, y);
+  const sel = G.selected;
+  if (sel && !sel.acted && !G.reach && u && targetsFor(sel).includes(u)) {
+    doAction(sel, u); return;
+  }
+  if (u && u.team === "player" && !u.acted) {
+    if (sel === u && G.reach) { G.reach = null; G.movedFrom = {x:u.x, y:u.y}; }
+    else selectUnit(u);
+    return;
+  }
+  if (sel && G.reach && canLand(G.reach, G.units, sel, x, y)) { tryMove(sel, x, y); return; }
+  if (u) { G.hover = {x, y}; return; }
+  deselect();
+}
+window.addEventListener("keydown", ev => {
+  const k = ev.key.toLowerCase();
+  if (k === "m") { G.muted = !G.muted; return; }
+  if (G.phase === "title" && (k === "enter" || k === " ")) { resetGame(); return; }
+  if (k === "r" && G.phase !== "title") { resetGame(); return; }
+  if (G.phase !== "player" || G.anim) return;
+  if (k === "arrowleft") G.cursor.x = Math.max(0, G.cursor.x - 1);
+  else if (k === "arrowright") G.cursor.x = Math.min(COLS - 1, G.cursor.x + 1);
+  else if (k === "arrowup") G.cursor.y = Math.max(0, G.cursor.y - 1);
+  else if (k === "arrowdown") G.cursor.y = Math.min(ROWS - 1, G.cursor.y + 1);
+  else if (k === "enter") { G.hover = {...G.cursor}; clickTile(G.cursor.x, G.cursor.y); return; }
+  else if (k === " ") { if (G.selected) doAction(G.selected, null); ev.preventDefault(); return; }
+  else if (k === "e") { endPlayerTurn(); return; }
+  else if (k === "escape") { if (G.movedFrom) undoMove(); else deselect(); return; }
+  else return;
+  G.hover = {...G.cursor};
+  ev.preventDefault();
+});
+
+/* ---------------- screenshot scenes (real game state, posed) ---------------- */
+function setScene(name) {
+  resetGame(20261214);
+  G.now = 12.5;
+  if (name === "title") { G.phase = "title"; }
+  else if (name === "move") {
+    const bram = G.units[0];
+    selectUnit(bram);
+    G.hover = {x:4, y:3}; G.cursor = {x:4, y:3};
+    say("Bram eyes the Ember Fort at the ford's heart.");
+  } else if (name === "combat") {
+    // mid-battle: heroes advanced, Ilya about to splash two Ashen
+    const pos = [[4,3],[2,2],[3,5],[2,4],[5,3],[6,2],[5,5],[6,4],[7,3]];
+    G.units.forEach((u, i) => { u.x = pos[i][0]; u.y = pos[i][1]; u.px = u.x; u.py = u.y; });
+    G.units[4].hp = 19; G.units[6].hp = 12; G.units[0].hp = 21; G.units[2].hp = 14;
+    G.round = 3;
+    const ilya = G.units[2];
+    G.selected = ilya; G.reach = null; G.movedFrom = {x:1, y:5};
+    G.hover = {x:5, y:5}; G.cursor = {x:5, y:5};
+    G.fortHold = {team:"player", count:1};
+    say("Ilya gathers ember-light over the river…");
+  } else if (name === "victory") {
+    G.units.forEach(u => { if (u.team === "enemy") u.hp = 0; });
+    G.units[0].hp = 18; G.units[1].hp = 12; G.units[3].hp = 20;
+    G.round = 6; G.phase = "over"; G.result = "victory";
+    say("The ford is quiet. The ember still burns.");
+  }
+  draw();
+}
+
+resetGame();
+G.phase = "title";
+window.__game = {G, resetGame, selectUnit, clickTile, doAction, endPlayerTurn,
+                 setScene, draw, update, alive, targetsFor, forecast,
+                 chooseEnemyAction, aggressivePlan, reachableTiles, canLand, resolveAction};
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
